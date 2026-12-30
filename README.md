@@ -14,7 +14,7 @@ one integer x with 0 <= x <= 10^7. It writes one line per query to
 primes p <= x.
 
 Method: few queries are answered from a shipped table
-(`table.txt`): pi and prime-sum totals before each block of 4096
+(`embedded table`): pi and prime-sum totals before each block of 4096
 numbers plus a bit mask of the odd primes inside the block, with
 only the asked-for blocks decoded. Many queries use an odd-only
 sieve of Eratosthenes on a bytearray with slice-assignment
