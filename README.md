@@ -13,7 +13,11 @@ one integer x with 0 <= x <= 10^7. It writes one line per query to
 `/output` (or `$MAKEFUN_OUTPUT_DIR`): pi(x) and the sum of all
 primes p <= x.
 
-Method: odd-only sieve of Eratosthenes on a bytearray with slice
-assignment marking, primes extracted via `itertools.compress` into
-an `array('I')`, prefix sums via `itertools.accumulate`, and the
-queries answered in bulk with `map(bisect_right, ...)`.
+Method: few queries are answered from a shipped table
+(`table.txt`): pi and prime-sum totals before each block of 4096
+numbers plus a bit mask of the odd primes inside the block, with
+only the asked-for blocks decoded. Many queries use an odd-only
+sieve of Eratosthenes on a bytearray with slice-assignment
+marking, primes extracted via `itertools.compress` into an
+`array('I')`, prefix sums via `itertools.accumulate`, and bulk
+block-bounded `map(bisect_right, ...)` lookups.
