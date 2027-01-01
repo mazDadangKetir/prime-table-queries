@@ -4,70 +4,86 @@ Input: line 1 is Q, then Q lines each holding one integer x with
 0 <= x <= 10^7. Output: Q lines, in input order, each holding
 pi(x) and sum(x), the count and sum of all primes p <= x.
 
-Method: an odd-only sieve of Eratosthenes on a bytearray (slice
-assignment marking, so marking runs in C), only up to the largest
-query. Answering then depends on how many queries there are,
-because the expensive stages differ (measured locally at limit
-10^7: sieve ~15 ms, extracting all 664579 primes ~140 ms, prefix
-sums ~60 ms, one bounded bisect plus formatting ~0.9 us):
+Method, after three blind rounds showed where the time goes:
+extracting 664579 primes from a sieve and building prefix sums
+costs far more than the sieve itself, and a shipped table only
+helps if it does not tax every run with parsing or decoding it.
+So the primes ship as their gaps, one printable character per
+gap, in a separate module (`table_data.py`) that is imported
+only when the largest query is big enough to need it. A
+`bytes.translate` (C speed) turns the characters back into gap
+values and `itertools.accumulate` rebuilds the prime list, both
+bulk C loops; no sieve and no per-prime Python work.
 
-* Few queries against a large limit: extracting every prime and
-  building prefix sums would dwarf the answering work, so instead
-  cumulative count/sum are precomputed per block of 4096 numbers
-  and each query adds a correction scan inside its own block only.
-* Many queries: primes are extracted with itertools.compress
-  into an array('I'), prefix sums with itertools.accumulate into
-  an array('Q'), and a table of pi at every 512-boundary bounds
-  each bisect_right to the ~35 primes of one block. One loop
-  bisects and formats each line, so no intermediate counts list
-  is built and traversed twice.
-* In between: the same primes/prefix arrays, answered by one
-  comprehension over map(bisect_right, ...) that formats each
-  line as its count arrives.
+Answering then splits by query count:
+
+* Few queries: full prefix sums would dwarf the answering, so
+  prime sums are checkpointed every 128 primes (chunk sums are
+  one C `sum` per chunk) and each query adds the sum of the at
+  most 127 primes after its checkpoint.
+* Many queries: full prefix sums via `accumulate`, then either
+  bulk `map(bisect_right, ...)` when the queries run in order
+  (sequential access suits a plain list) or a block-bounded
+  bisect over an `array('I')` when they jump around.
+
+Small limits never import the table: a plain odd-only sieve is
+cheaper there, and it is also the fallback if the table module
+is missing.
 """
 
 import os
 from array import array
 from bisect import bisect_right
 from itertools import accumulate, compress, repeat
-from math import isqrt
+from math import isqrt, log
 
 
-def _block_answers(queries, sieve, size):
-    """Answer few queries from per-block cumulative count/sum.
+def _sieve_primes(limit):
+    """All primes <= limit from an odd-only bytearray sieve."""
+    size = (limit + 1) // 2
+    sieve = bytearray(b"\x01") * size
+    sieve[0] = 0
+    for i in range(3, isqrt(limit) + 1, 2):
+        if sieve[i // 2]:
+            start = (i * i) // 2
+            sieve[start::i] = b"\x00" * ((size - 1 - start) // i + 1)
+    return [2] + list(compress(range(1, limit + 1, 2), sieve))
 
-    Block k covers odd indices [2048k, 2048k+2048), i.e. numbers
-    [4096k, 4096k+4096). base_count[k]/base_sum[k] hold pi/sum for
-    everything before block k, seeded with the prime 2 (the sieve
-    itself only tracks odd numbers, and sieve[0] = 0 excludes 1).
+
+def _table_primes(limit):
+    """All primes up to past `limit`, rebuilt from shipped gaps.
+
+    The table holds one character per prime gap starting from
+    the gap 2 -> 3; translating gives the gap values, and
+    accumulate with initial=2 yields 2, 3, 5, ... directly.
+    Only a prefix of the gaps is decoded when the limit allows:
+    the estimate overshoots pi(limit) and is doubled in the
+    unlikely case it fell short, so the result always contains
+    every prime <= limit (plus possibly a few above it, which
+    bisect and the checkpoints simply never reach... except
+    that prefix sums past pi(limit) are never indexed either).
     """
-    base_count = [1]
-    base_sum = [2]
-    count = 1
-    total = 2
-    for start in range(0, size, 2048):
-        end = start + 2048
-        count += sieve.count(1, start, end)
-        total += sum(compress(range(2 * start + 1, 2 * min(end, size) + 1, 2),
-                               sieve[start:end]))
-        base_count.append(count)
-        base_sum.append(total)
+    from table_data import DATA, TABLE
 
-    view = memoryview(sieve)
-    lines = []
-    append = lines.append
-    for q in queries:
-        if q < 2:
-            append("0 0")
-            continue
-        k = q >> 12
-        start = k << 11
-        end = (q + 1) // 2  # sieve indices i with 2*i+1 <= q are i < end
-        c = base_count[k] + sieve.count(1, start, end)
-        s = base_sum[k] + sum(compress(range(2 * start + 1, q + 1, 2),
-                                       view[start:end]))
-        append(f"{c} {s}")
-    return ("\n".join(lines) + "\n").encode()
+    seq = DATA.translate(TABLE)
+    if limit >= 10_000_000:
+        return list(accumulate(seq, initial=2))
+    est = int(limit / (log(limit) - 1) * 1.2) + 100
+    est = min(len(seq), max(est, 10))
+    primes = list(accumulate(seq[:est], initial=2))
+    while primes[-1] <= limit and est < len(seq):
+        est = min(len(seq), est * 2)
+        primes = list(accumulate(seq[:est], initial=2))
+    return primes
+
+
+def _ordered(queries):
+    """True if a stride sample of the queries runs one way."""
+    step = max(1, len(queries) // 360)
+    sample = queries[::step]
+    up = all(a <= b for a, b in zip(sample, sample[1:]))
+    down = all(a >= b for a, b in zip(sample, sample[1:]))
+    return up or down
 
 
 def solve(data):
@@ -81,31 +97,24 @@ def solve(data):
     if limit < 2:
         return b"0 0\n" * len(queries)
 
-    # Index i stands for the odd number 2*i+1; i=0 is 1, not prime.
-    size = (limit + 1) // 2
-    sieve = bytearray(b"\x01") * size
-    sieve[0] = 0
-    for i in range(3, isqrt(limit) + 1, 2):
-        if sieve[i // 2]:
-            start = (i * i) // 2
-            sieve[start::i] = b"\x00" * ((size - 1 - start) // i + 1)
+    if limit <= 300_000:
+        primes = _sieve_primes(limit)
+    else:
+        try:
+            primes = _table_primes(limit)
+        except ImportError:
+            primes = _sieve_primes(limit)
 
-    # The block path saves the prime extraction + prefix sums
-    # (~200 ms at limit 10^7) but pays a within-block scan per
-    # query, so it only wins when queries are few relative to
-    # the limit.
-    if len(queries) <= 800 and limit >= 12000 * len(queries):
-        return _block_answers(queries, sieve, size)
-
-    primes = array("I", [2])
-    primes.extend(compress(range(1, limit + 1, 2), sieve))
-    prefix = array("Q", accumulate(primes, initial=0))
-
-    if len(queries) >= 20000:
-        # table[k] = pi(512k - 1), so a query in block k bisects
-        # only primes[table[k]:table[k+1]] (~35 primes).
+    if len(queries) <= 20_000:
+        # Checkpoint prime sums every 128 primes; a query adds
+        # the sum of the primes between its checkpoint and pi(x).
+        chunk = 128
+        checks = list(accumulate(
+            [sum(primes[i:i + chunk])
+             for i in range(0, len(primes), chunk)], initial=0))
+        packed = array("I", primes)
         table = [0]
-        table.extend(map(bisect_right, repeat(primes),
+        table.extend(map(bisect_right, repeat(packed),
                          range(511, limit + 512, 512)))
         lines = []
         append = lines.append
@@ -115,12 +124,31 @@ def solve(data):
                 append("0 0")
                 continue
             k = q >> 9
-            c = br(primes, q, table[k], table[k + 1])
-            append(f"{c} {prefix[c]}")
+            c = br(packed, q, table[k], table[k + 1])
+            lo = c & ~127
+            append(f"{c} {checks[c >> 7] + sum(primes[lo:c])}")
         return ("\n".join(lines) + "\n").encode()
 
-    lines = [f"{c} {prefix[c]}"
-             for c in map(bisect_right, repeat(primes), queries)]
+    prefix = list(accumulate(primes, initial=0))
+    if _ordered(queries):
+        counts = map(bisect_right, repeat(primes), queries)
+        lines = [f"{c} {prefix[c]}" for c in counts]
+        return ("\n".join(lines) + "\n").encode()
+
+    packed = array("I", primes)
+    table = [0]
+    table.extend(map(bisect_right, repeat(packed),
+                     range(511, limit + 512, 512)))
+    lines = []
+    append = lines.append
+    br = bisect_right
+    for q in queries:
+        if q < 2:
+            append("0 0")
+            continue
+        k = q >> 9
+        c = br(packed, q, table[k], table[k + 1])
+        append(f"{c} {prefix[c]}")
     return ("\n".join(lines) + "\n").encode()
 
 

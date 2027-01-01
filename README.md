@@ -13,11 +13,11 @@ one integer x with 0 <= x <= 10^7. It writes one line per query to
 `/output` (or `$MAKEFUN_OUTPUT_DIR`): pi(x) and the sum of all
 primes p <= x.
 
-Method: few queries are answered from a shipped table
-(`embedded table`): pi and prime-sum totals before each block of 4096
-numbers plus a bit mask of the odd primes inside the block, with
-only the asked-for blocks decoded. Many queries use an odd-only
-sieve of Eratosthenes on a bytearray with slice-assignment
-marking, primes extracted via `itertools.compress` into an
-`array('I')`, prefix sums via `itertools.accumulate`, and bulk
-block-bounded `map(bisect_right, ...)` lookups.
+Method: the primes ship as their gaps, one printable character
+per gap in `table_data.py`, imported only for large limits;
+`bytes.translate` plus `itertools.accumulate` rebuild the prime
+list in bulk C loops, with no sieve and no per-prime Python
+work. Few queries use prime-sum checkpoints every 128 primes;
+many queries use full prefix sums with bulk or block-bounded
+`bisect_right` lookups. Small limits use a plain odd-only sieve
+and never import the table.
